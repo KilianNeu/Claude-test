@@ -13,6 +13,7 @@ import re
 import ssl
 import sys
 import time
+import urllib.error
 import urllib.request
 
 TEAM_ID = 8697          # SV Werder Bremen bei FotMob
@@ -53,10 +54,55 @@ def ssl_context():
     return ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
 
 
+# Die JSON-API von FotMob (/api/data/...) verlangt seit Dezember 2026 einen signierten
+# "x-mas"-Header. Dieselben Daten stecken aber in den normalen Webseiten (__NEXT_DATA__),
+# deshalb werden die API-Adressen hier auf die passenden Seiten umgelenkt.
+PAGES = {
+    "teams": ("https://www.fotmob.com/teams/{id}/overview/x", lambda pp, i: pp["fallback"][f"team-{i}"]),
+    "playerData": ("https://www.fotmob.com/players/{id}/x", lambda pp, i: pp["data"]),
+    "matchDetails": ("https://www.fotmob.com/match/{id}", lambda pp, i: pp),
+    "leagues": ("https://www.fotmob.com/leagues/{id}/overview/x", lambda pp, i: pp),
+}
+NEXT_DATA = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
+
+
+def fetch(url, ctx):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,application/json"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
+                return r.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or attempt == 2:
+                raise
+        except urllib.error.URLError:
+            if attempt == 2:
+                raise
+        time.sleep(3 * (attempt + 1))
+
+
 def get(url, ctx):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
-        return json.load(r)
+    m = re.match(r"https://www\.fotmob\.com/api/data/(\w+)\?(?:id|matchId)=(\d+)", url)
+    if not m or m.group(1) not in PAGES:
+        return json.loads(fetch(url, ctx))
+    page, pick = PAGES[m.group(1)]
+    html = fetch(page.format(id=m.group(2)), ctx)
+    nd = NEXT_DATA.search(html)
+    if not nd:
+        raise RuntimeError(f"Keine __NEXT_DATA__ in {page.format(id=m.group(2))}")
+    d = pick(json.loads(nd.group(1))["props"]["pageProps"], m.group(2))
+    if m.group(1) == "playerData" and "initialMatchesPage" not in d:
+        d["initialMatchesPage"] = {"matches": d.get("recentMatches") or []}
+    if m.group(1) == "teams" and "allTransfers" not in (d.get("transfers") or {}):
+        seen, alle = set(), []
+        for lst in ((d.get("transfers") or {}).get("data") or {}).values():
+            for t in lst:
+                k = (t.get("playerId"), t.get("transferDate"), t.get("toClubId"))
+                if k not in seen:
+                    seen.add(k)
+                    alle.append(t)
+        d.setdefault("transfers", {})["allTransfers"] = alle
+    return d
 
 
 def num(x):
